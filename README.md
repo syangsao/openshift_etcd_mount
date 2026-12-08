@@ -49,6 +49,9 @@ snapshot. The procedure migrates the **live** etcd data in place with `rsync`
 
 # preview the YAML:
 ./etcd-move-to-disk.sh -d /dev/sdb --dry-run
+
+# apply, watch the rollout to completion, then print mount + etcd endpoint status:
+./etcd-move-to-disk.sh -d /dev/sdb --wait
 ```
 
 The script renders a `MachineConfig` (`etcd-mc.yml` by default) and, unless

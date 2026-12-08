@@ -24,6 +24,8 @@ OUT_FILE="etcd-mc.yml"
 DEVICE_GLOB=""
 APPLY=1
 DRY_RUN=0
+WAIT=0
+WAIT_TIMEOUT=5400   # seconds to wait for the pool rollout with --wait
 
 err()  { printf 'error: %s\n' "$*" >&2; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -46,12 +48,16 @@ Options:
   -o, --output       Output YAML file                 (default: etcd-mc.yml)
       --no-apply     Write the YAML but do not apply it to the cluster
       --dry-run      Print the YAML to stdout; do not write or apply
+      --wait           After applying, monitor the pool rollout until complete,
+                       then print per-node mount verification plus etcd member
+                       list and endpoint status (timeout: 5400s, edit WAIT_TIMEOUT)
   -h, --help         Show this help and exit
 
 Examples:
   ./etcd-move-to-disk.sh -d '/dev/sd*'
   ./etcd-move-to-disk.sh -d /dev/sdb --no-apply
   ./etcd-move-to-disk.sh -d '/dev/nvme*[0-9]*n*' -r master
+  ./etcd-move-to-disk.sh -d /dev/sdb --wait     # apply, watch rollout, print etcd status
 USAGE
 }
 
@@ -63,6 +69,7 @@ while [[ $# -gt 0 ]]; do
     -o|--output)      OUT_FILE="${2:--o requires a value}";    shift 2 ;;
     --no-apply)       APPLY=0; shift ;;
     --dry-run)        DRY_RUN=1; APPLY=0; shift ;;
+    --wait)           WAIT=1;            shift ;;
     -h|--help)        usage; exit 0 ;;
     *)                err "unknown option: $1"; echo; usage >&2; exit 1 ;;
   esac
@@ -204,6 +211,66 @@ spec:
 YAML
 }
 
+# --- post-apply: optional rollout monitoring + result verification ----------
+
+wait_for_rollout() {
+  local old_cfg="$1" deadline=$((SECONDS + WAIT_TIMEOUT)) prev="" line cur cfg upd upding degr total ready
+  info "waiting for MachineConfigPool '${ROLE}' rollout (timeout ${WAIT_TIMEOUT}s)..."
+  while (( SECONDS < deadline )); do
+    line=$(oc get machineconfigpool "$ROLE" --no-headers 2>/dev/null) || { sleep 30; continue; }
+    # NAME CONFIG UPDATED UPDATING DEGRADED MACHINECOUNT READYMACHINECOUNT ...
+    set -- $line
+    [[ $# -ge 7 ]] || { sleep 30; continue; }
+    cfg=$2 upd=$3 upding=$4 degr=$5 total=$6 ready=$7
+    cur="cfg=${cfg#rendered-} upd=$upd upding=$upding degraded=$degr ready=$ready/$total"
+    if [[ "$cur" != "$prev" ]]; then info "state: $cur"; prev="$cur"; fi
+    # Complete only once the pool has rolled to a NEW config and settled.
+    if [[ "$cfg" != "$old_cfg" && "$upd" == True && "$upding" == False \
+          && "$degr" == False && "$ready" == "$total" ]]; then
+      return 0
+    fi
+    sleep 30
+  done
+  err "timed out after ${WAIT_TIMEOUT}s; last state: ${prev:-unknown}"
+  return 1
+}
+
+verify_result() {
+  local n fst pod nodes
+  nodes=$(oc get nodes -l "node-role.kubernetes.io/${ROLE}" -o name 2>/dev/null | cut -d/ -f2)
+  if [[ -z "$nodes" ]]; then
+    err "no nodes found with label node-role.kubernetes.io/${ROLE}"
+    return 1
+  fi
+  info "verifying mounts on: ${nodes//$'\n'/ }"
+  echo
+  oc get machineconfigpool "$ROLE" --no-headers
+  echo
+  for n in $nodes; do
+    echo "--- ${n}"
+    oc debug "node/${n}" --as-root -q -- sh -c '
+      tgt=/host/var/lib/etcd
+      src=$(findmnt -rn -o SOURCE "$tgt" 2>/dev/null)
+      if [ -z "$src" ]; then echo "  NOT MOUNTED: /var/lib/etcd"; exit 1; fi
+      fst=$(findmnt -rn -o FSTYPE "$tgt")
+      echo "  mount: $src -> /var/lib/etcd ($fst)"
+      echo "  fs:    $(blkid "$src" 2>/dev/null)"
+      if [ -d "$tgt/member" ]; then
+        echo "  data:  member dir present ($(du -sh "$tgt" 2>/dev/null | cut -f1))"
+      else
+        echo "  data:  WARNING - no member dir on the new mount"
+      fi
+    ' 2>&1 | grep -v "^If you don't see\|^Starting maintenance\|^pod/\|^debug pod\|defaulting\|Warning" || true
+  done
+  echo
+  pod="etcd-$(echo "$nodes" | head -1)"
+  info "etcd member list (via ${pod}):"
+  oc rsh -n openshift-etcd "$pod" etcdctl member list -w table || warn "member list failed on ${pod}"
+  echo
+  info "etcd endpoint status:"
+  oc rsh -n openshift-etcd "$pod" sh -c "etcdctl endpoint status --cluster -w table" || warn "endpoint status failed on ${pod}"
+}
+
 if [[ $DRY_RUN -eq 1 ]]; then
   render_mc
   exit 0
@@ -225,8 +292,17 @@ if oc get machineconfig "$MC_NAME" >/dev/null 2>&1; then
   exit 1
 fi
 
+OLD_CFG=$(oc get machineconfigpool "$ROLE" -o jsonpath='{.spec.configuration.name}' 2>/dev/null || echo "")
+
 info "applying MachineConfig '${MC_NAME}' (role=${ROLE}) ..."
 oc create -f "$OUT_FILE"
 
-info "done. Verify on a node with:"
-echo    "  oc debug node/<node_name> -- grep -w /var/lib/etcd /proc/mounts"
+if [[ $WAIT -eq 1 ]]; then
+  wait_for_rollout "$OLD_CFG"
+  verify_result
+  exit 0
+fi
+
+info "done. Watch progress with: oc get machineconfigpool ${ROLE} -w"
+echo "Then verify a node's mount with:"
+echo "  oc debug node/<node_name> --as-root -q -- sh -c \"findmnt -rn -o SOURCE,TARGET,FSTYPE /host/var/lib/etcd\""
