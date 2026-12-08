@@ -123,9 +123,28 @@ that already holds data.
 After the rollout completes, confirm the mount on a node:
 
 ```bash
-oc debug node/<node_name> -- grep -w /var/lib/etcd /proc/mounts
-# expected: /dev/sdb /var/lib/etcd xfs rw,seclabel,... 0 0
+# Inside an `oc debug` pod the host filesystem appears under `/host`, and
+# `grep -w` will not match `/host/var/lib/etcd` — use findmnt (or plain grep):
+oc debug node/<node_name> --as-root -q -- sh -c \
+  "findmnt -rn -o SOURCE,TARGET,FSTYPE /host/var/lib/etcd"
+# expected: /dev/sdb  /host/var/lib/etcd  xfs
 ```
+
+---
+
+## Test results: leia cluster (2026-12-08)
+
+The procedure above was executed end-to-end on the **leia** test cluster
+(OCP 4.22.8, 3 masters): a raw 100 G `/dev/sdb` attached to every master, then
+`./etcd-move-to-disk.sh -d /dev/sdb`. All three masters rolling-rebooted onto
+the new config (~60 min total; API and etcd quorum held throughout). Every
+master ended with `/var/lib/etcd` mounted from its own XFS-formatted `sdb`
+(label `var-lib-etcd`), live data rsync'd over, all four systemd units active,
+and etcd healthy: 3/3 members started, consistent raft index across endpoints,
+34/34 cluster operators available.
+
+Full timeline, per-node verification tables, observed output, and gotchas:
+[LEIA-DISK-MOVE-TEST-RESULTS.md](LEIA-DISK-MOVE-TEST-RESULTS.md)
 
 ---
 
@@ -133,3 +152,4 @@ oc debug node/<node_name> -- grep -w /var/lib/etcd /proc/mounts
 
 - `etcd-move-to-disk.sh` — the automation script (renders + applies the MachineConfig).
 - `etcd-mc.yml` — generated output (git-ignored).
+- `LEIA-DISK-MOVE-TEST-RESULTS.md` — detailed results of the verified leia cluster run (2026-12-08).
