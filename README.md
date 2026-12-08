@@ -56,6 +56,40 @@ The script renders a `MachineConfig` (`etcd-mc.yml` by default) and, unless
 
 ---
 
+## Procedure at a glance
+
+End-to-end flow: the admin-side steps, the MCO rollout, and the per-node boot sequence.
+
+```mermaid
+flowchart TD
+    subgraph ADMIN["Admin side (once)"]
+        A["Take etcd backup (prerequisite)"] --> B["Target disk already attached,<br/>detected with lsblk"]
+        B --> C["Run etcd-move-to-disk.sh -d '/dev/sd*'"]
+        C --> D["Render MachineConfig:<br/>finder script + 4 systemd units"]
+        D --> E["oc create -f etcd-mc.yml"]
+    end
+
+    E --> R["MachineConfig Operator rolls the config<br/>out to every node in the pool"]
+
+    subgraph NODE["On each node (systemd boot order)"]
+        R --> F["find-secondary-device.service"]
+        F --> G{"Device with no filesystem<br/>signature? (blkid exit 2)"}
+        G -->|yes| H["mkfs.xfs -L var-lib-etcd<br/>+ touch /etc/var-lib-etcd-mount"]
+        G -->|"no: exit 77"| X["no secondary device found<br/>(systemd retries the unit)"]
+        H --> M["var-lib-etcd.mount:<br/>/dev/disk/by-label/var-lib-etcd<br/>mounted at /var/lib/etcd"]
+        M --> S{"New mount empty?<br/>! -d /var/lib/etcd/member"}
+        S -->|yes| T["rsync live etcd data from the root<br/>filesystem onto the new mount"]
+        S -->|no| U["skip rsync (data already present)"]
+        T --> RC["restorecon -R /var/lib/etcd<br/>(SELinux contexts)"]
+        U --> RC
+        RC --> CRI["crio.service starts etcd<br/>on the dedicated disk"]
+    end
+
+    CRI --> V["Verify the mount:<br/>oc debug node/NODE --<br/>grep -w /var/lib/etcd /proc/mounts"]
+```
+
+---
+
 ## What the MachineConfig installs
 
 On every node in the pool, four systemd units are added:
