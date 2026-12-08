@@ -25,7 +25,7 @@ DEVICE_GLOB=""
 APPLY=1
 DRY_RUN=0
 WAIT=0
-WAIT_TIMEOUT=5400   # seconds to wait for the pool rollout with --wait
+WAIT_TIMEOUT="${WAIT_TIMEOUT:-5400}"   # seconds to wait for the pool rollout with --wait
 
 err()  { printf 'error: %s\n' "$*" >&2; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -50,7 +50,8 @@ Options:
       --dry-run      Print the YAML to stdout; do not write or apply
       --wait           After applying, monitor the pool rollout until complete,
                        then print per-node mount verification plus etcd member
-                       list and endpoint status (timeout: 5400s, edit WAIT_TIMEOUT)
+                       list and endpoint status (default timeout 5400s;
+                       override with WAIT_TIMEOUT=<seconds>)
   -h, --help         Show this help and exit
 
 Examples:
